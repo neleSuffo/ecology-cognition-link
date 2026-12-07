@@ -31,23 +31,33 @@ predictors <- c(
 )
 
 label_dict <- c(
-  "Intercept_only"                   = "Intercept only",
-  "age_at_test"                      = "Age",
-  "pct_Interacting"                  = "Time interacting",
-  "kcds_exposure_per_Interacting"    = "Directed speech (int.)",
-  "ohs_exposure_per_Not_Interacting" = "Overheard speech (non-int.)",
-  "kcs_per_overall"                  = "Child speech (overall)",
-  "turns_per_minute_interacting"     = "Turns/min (int.)",
-  "agency_initiation_prop"           = "Conversational agency",
-  "avg_turn_duration"                = "Child turn duration",
-  "pct_face_visible"                 = "Face visibility"
+  "Intercept_only"                         = "Intercept only",
+  "age_at_test"                            = "Age",
+  # Additive main effects (Predictor + Age)
+  "pct_Interacting"                        = "Time interacting",
+  "kcds_exposure_per_Interacting"          = "Directed speech (int.)",
+  "ohs_exposure_per_Not_Interacting"       = "Overheard speech (non-int.)",
+  "kcs_per_overall"                        = "Child speech (overall)",
+  "turns_per_minute_interacting"           = "Turns/min (int.)",
+  "agency_initiation_prop"                 = "Conversational agency",
+  "avg_turn_duration"                      = "Child turn duration",
+  "pct_face_visible"                       = "Face visibility",
+  # Interaction terms (Predictor × Age)
+  "pct_Interacting_x_age"                  = "Time interacting × Age",
+  "kcds_exposure_per_Interacting_x_age"    = "Directed speech (int.) × Age",
+  "ohs_exposure_per_Not_Interacting_x_age" = "Overheard speech (non-int.) × Age",
+  "kcs_per_overall_x_age"                  = "Child speech (overall) × Age",
+  "turns_per_minute_interacting_x_age"     = "Turns/min (int.) × Age",
+  "agency_initiation_prop_x_age"           = "Conversational agency × Age",
+  "avg_turn_duration_x_age"                = "Child turn duration × Age",
+  "pct_face_visible_x_age"                 = "Face visibility × Age"
 )
 ```
 
 ```{r fit_function}
 fit_and_compare_age_adjusted <- function(df, successes_col, trials_col, predictors, outcome_tag, compute_bf = FALSE) {
   
-  # 1. Complete-case dataset across age + all 8 predictors
+  # 1. Complete-case dataset across age + all 8 predictors (z-scored)
   model_df <- df %>%
     select(all_of(c(successes_col, trials_col, "age_at_test", predictors))) %>%
     drop_na() %>%
@@ -60,7 +70,7 @@ fit_and_compare_age_adjusted <- function(df, successes_col, trials_col, predicto
     prior(student_t(3, 0, 2.5), class = "Intercept")
   )
   
-  # 2. Fit Intercept-Only Baseline (~ 1)
+  # 2. Intercept-Only Baseline (~ 1)
   fit_null <- brm(
     formula   = as.formula(paste0(lhs, " ~ 1")),
     data      = model_df,
@@ -73,7 +83,7 @@ fit_and_compare_age_adjusted <- function(df, successes_col, trials_col, predicto
     backend = "rstan"
   )
   
-  # 3. Fit Age-Only Benchmark (~ age_at_test)
+  # 3. Age-Only Benchmark (~ age_at_test)
   fit_age <- brm(
     formula   = as.formula(paste0(lhs, " ~ age_at_test")),
     data      = model_df,
@@ -86,10 +96,10 @@ fit_and_compare_age_adjusted <- function(df, successes_col, trials_col, predicto
     backend = "rstan"
   )
   
-  # 4. Fit Age-Adjusted Models (~ age_at_test + predictor_i)
+  # 4a. Additive Age-Adjusted Models (~ age_at_test + target_pred)
   first_df <- model_df %>% mutate(target_pred = .data[[predictors[1]]])
   
-  fit_template <- brm(
+  fit_add_template <- brm(
     formula   = as.formula(paste0(lhs, " ~ age_at_test + target_pred")),
     data      = first_df,
     family    = binomial(link = "logit"),
@@ -101,22 +111,51 @@ fit_and_compare_age_adjusted <- function(df, successes_col, trials_col, predicto
     backend = "rstan"
   )
   
-  fits_8 <- lapply(seq_along(predictors), function(i) {
-    if (i == 1) return(fit_template)
+  fits_add_8 <- lapply(seq_along(predictors), function(i) {
+    if (i == 1) return(fit_add_template)
     tmp_df <- model_df %>% mutate(target_pred = .data[[predictors[i]]])
-    update(fit_template, newdata = tmp_df, seed = 123, refresh = 0)
+    update(fit_add_template, newdata = tmp_df, seed = 123, refresh = 0)
   })
-  names(fits_8) <- predictors
+  names(fits_add_8) <- predictors
+  
+  # 4b. Interaction Models (~ age_at_test * target_pred)
+  fit_int_template <- brm(
+    formula   = as.formula(paste0(lhs, " ~ age_at_test * target_pred")),
+    data      = first_df,
+    family    = binomial(link = "logit"),
+    prior     = priors_slope,
+    save_pars = save_pars(all = compute_bf),
+    chains = 4, iter = 4000, warmup = 1000, cores = 4,
+    seed = 123, refresh = 0,
+    control = list(adapt_delta = 0.99),
+    backend = "rstan"
+  )
+  
+  fits_int_8 <- lapply(seq_along(predictors), function(i) {
+    if (i == 1) return(fit_int_template)
+    tmp_df <- model_df %>% mutate(target_pred = .data[[predictors[i]]])
+    update(fit_int_template, newdata = tmp_df, seed = 123, refresh = 0)
+  })
+  names(fits_int_8) <- paste0(predictors, "_x_age")
   
   all_fits <- c(
     list(Intercept_only = fit_null, age_at_test = fit_age),
-    fits_8
+    fits_add_8,
+    fits_int_8
   )
   
-  # 5. PSIS-LOO Comparison & Stacking Weights
+  # 5. PSIS-LOO Comparison & Stacking Weights across all 18 models
   loo_list <- lapply(all_fits, loo)
   loo_comp <- as.data.frame(loo_compare(loo_list)) %>%
-    rownames_to_column("model")
+    rownames_to_column("model") %>%
+    mutate(
+      model_type = case_when(
+        model == "Intercept_only"    ~ "Intercept",
+        model == "age_at_test"       ~ "Age only",
+        str_ends(model, "_x_age")    ~ "Interaction (× Age)",
+        TRUE                         ~ "Additive (+ Age)"
+      )
+    )
   
   stack_w <- loo_model_weights(loo_list, method = "stacking")
   pbma_w  <- loo_model_weights(loo_list, method = "pseudobma")
@@ -132,44 +171,65 @@ fit_and_compare_age_adjusted <- function(df, successes_col, trials_col, predicto
     )
   
   if (compute_bf) {
-    bf_vals <- sapply(names(all_fits), function(m_name) {
+    # BF comparing each model against Age-only
+    bf_vs_age <- sapply(names(all_fits), function(m_name) {
       if (m_name == "age_at_test") return(1.0)
       bayes_factor(all_fits[[m_name]], fit_age, silent = TRUE)$bf
     })
+    
+    # BF comparing each Interaction model directly against its nested Additive model
+    bf_vs_add <- sapply(predictors, function(p_name) {
+      int_name <- paste0(p_name, "_x_age")
+      bayes_factor(fits_int_8[[int_name]], fits_add_8[[p_name]], silent = TRUE)$bf
+    })
+    names(bf_vs_add) <- paste0(predictors, "_x_age")
+    
     comparison_table <- comparison_table %>%
-      left_join(tibble(model = names(bf_vals), BF_vs_age = as.numeric(bf_vals)), by = "model")
+      left_join(tibble(model = names(bf_vs_age), BF_vs_age = as.numeric(bf_vs_age)), by = "model") %>%
+      left_join(tibble(model = names(bf_vs_add), BF_vs_add = as.numeric(bf_vs_add)), by = "model")
   }
   
   write_csv(comparison_table, paste0("../outputs/bayes_comparison_age_adj_", outcome_tag, ".csv"))
   
-  # 6. Extract Age-Adjusted Slopes for the 8 Predictors (plus Age from fit_age)
-  age_draws <- as_draws_df(fit_age)[["b_age_at_test"]]
-  age_row <- tibble(
-    predictor = "age_at_test",
-    median    = median(age_draws),
-    mad       = mad(age_draws),
-    ci95_low  = quantile(age_draws, 0.025),
-    ci80_low  = quantile(age_draws, 0.10),
-    ci80_high = quantile(age_draws, 0.90),
-    ci95_high = quantile(age_draws, 0.975),
-    prob_pos  = mean(age_draws > 0)
+  # 6. Extract Slopes: Age (fit_age), Main Effects (fits_add_8), and Interactions (fits_int_8)
+  summarize_draws <- function(draws, pred_id, m_type) {
+    tibble(
+      predictor  = pred_id,
+      model_type = m_type,
+      median     = median(draws),
+      mad        = mad(draws),
+      ci95_low   = quantile(draws, 0.025),
+      ci80_low   = quantile(draws, 0.10),
+      ci80_high  = quantile(draws, 0.90),
+      ci95_high  = quantile(draws, 0.975),
+      prob_pos   = mean(draws > 0)
+    )
+  }
+  
+  age_row <- summarize_draws(
+    as_draws_df(fit_age)[["b_age_at_test"]],
+    "age_at_test",
+    "Age only"
   )
   
-  pred_rows <- map_dfr(predictors, function(p_name) {
-    draws <- as_draws_df(fits_8[[p_name]])[["b_target_pred"]]
-    tibble(
-      predictor = p_name,
-      median    = median(draws),
-      mad       = mad(draws),
-      ci95_low  = quantile(draws, 0.025),
-      ci80_low  = quantile(draws, 0.10),
-      ci80_high = quantile(draws, 0.90),
-      ci95_high = quantile(draws, 0.975),
-      prob_pos  = mean(draws > 0)
+  add_rows <- map_dfr(predictors, function(p_name) {
+    summarize_draws(
+      as_draws_df(fits_add_8[[p_name]])[["b_target_pred"]],
+      p_name,
+      "Additive (+ Age)"
     )
   })
   
-  slope_summary <- bind_rows(age_row, pred_rows)
+  int_rows <- map_dfr(predictors, function(p_name) {
+    int_name <- paste0(p_name, "_x_age")
+    summarize_draws(
+      as_draws_df(fits_int_8[[int_name]])[["b_age_at_test:target_pred"]],
+      int_name,
+      "Interaction (× Age)"
+    )
+  })
+  
+  slope_summary <- bind_rows(age_row, add_rows, int_rows)
   write_csv(slope_summary, paste0("../outputs/age_adjusted_slopes_", outcome_tag, ".csv"))
   
   list(
@@ -203,6 +263,8 @@ res_age_prag <- fit_and_compare_age_adjusted(
 
 kable(res_age_orev$comparison, digits = 3, caption = "oREV: Age-Adjusted Bayesian Model Comparison (10 Models)")
 kable(res_age_prag$comparison, digits = 3, caption = "PRAG: Age-Adjusted Bayesian Model Comparison (10 Models)")
+
+res_age_orev$comparison
 ```
 
 ```{r create_combined_plot}
@@ -346,6 +408,367 @@ ggsave(
   prag_row,
   width = 8,
   height = 5,
+  dpi = 300
+)
+```
+
+```{r create_combined_interaction_plot}
+elpd_labels <- c(label_dict, "age_at_test" = "Age only")
+
+type_colors <- c(
+  "Age only"            = "#66787C",
+  "Additive (+ Age)"    = "black",
+  "Interaction (× Age)" = "#8D8E3D"
+)
+
+base_theme <- theme_bw(base_size = 15) +
+  theme(
+    plot.title      = element_text(hjust = 0.5, face = "bold", size = 14, margin = margin(b = 8)),
+    axis.title.x    = element_text(size = 12.5, margin = margin(t = 6)),
+    axis.text.y     = element_text(size = 11.5),
+    axis.text.x     = element_text(size = 11.5),
+    legend.position = "top",
+    legend.title    = element_blank(),
+    legend.text     = element_text(size = 12, face = "bold"),
+    plot.margin     = margin(t = 8, r = 12, b = 8, l = 8)
+  )
+
+# Hide redundant y-axis labels on right-hand panels (B & D)
+right_col_theme <- theme(
+  axis.text.y  = element_blank(),
+  axis.ticks.y = element_blank()
+)
+
+# Remove Intercept_only baseline and capture natural ELPD_LOO order per domain (17 models each)
+orev_comp_plot <- res_age_orev$comparison %>% filter(model != "Intercept_only")
+prag_comp_plot <- res_age_prag$comparison %>% filter(model != "Intercept_only")
+
+orev_natural_order <- orev_comp_plot$model
+prag_natural_order <- prag_comp_plot$model
+
+# Shared x-axis limits per column so tick marks and 0-lines align vertically
+elpd_min  <- min(c(orev_comp_plot$elpd_diff - orev_comp_plot$se_diff,
+                   prag_comp_plot$elpd_diff - prag_comp_plot$se_diff), na.rm = TRUE)
+elpd_max  <- max(c(orev_comp_plot$elpd_diff + orev_comp_plot$se_diff,
+                   prag_comp_plot$elpd_diff + prag_comp_plot$se_diff), na.rm = TRUE)
+elpd_pad  <- 0.05 * (elpd_max - elpd_min)
+elpd_xlim <- c(elpd_min - elpd_pad, elpd_max + elpd_pad)
+
+slope_min  <- min(c(res_age_orev$slopes$ci95_low, res_age_prag$slopes$ci95_low), na.rm = TRUE)
+slope_max  <- max(c(res_age_orev$slopes$ci95_high, res_age_prag$slopes$ci95_high), na.rm = TRUE)
+slope_pad  <- 0.05 * (slope_max - slope_min)
+slope_xlim <- c(slope_min - slope_pad, slope_max + slope_pad)
+
+# Panels A & C: PSIS-LOO Model Comparison
+plot_elpd <- function(comp_df, order_vec, x_limits,
+                      show_y = TRUE, show_x = TRUE, show_title = TRUE) {
+  p <- comp_df %>%
+    mutate(
+      model      = factor(model, levels = rev(order_vec)),
+      model_type = factor(model_type, levels = names(type_colors))
+    ) %>%
+    ggplot(aes(x = elpd_diff, y = model, color = model_type)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_errorbar(aes(xmin = elpd_diff - se_diff, xmax = elpd_diff + se_diff), width = 0.25) +
+    geom_point(size = 2.4) +
+    scale_color_manual(values = type_colors) +
+    scale_y_discrete(labels = elpd_labels) +
+    coord_cartesian(xlim = x_limits) +
+    labs(
+      title = if (show_title) "Out-of-Sample Model Comparison" else NULL,
+      x     = if (show_x) expression(Delta * ELPD[LOO] %+-% SE) else NULL,
+      y     = NULL
+    ) +
+    base_theme
+  if (!show_y) p <- p + right_col_theme
+  p
+}
+
+# Panels B & D: Standardized Effect Sizes
+plot_slopes <- function(slope_df, order_vec, x_limits,
+                        show_y = TRUE, show_x = TRUE, show_title = TRUE) {
+  p <- slope_df %>%
+    mutate(
+      predictor  = factor(predictor, levels = rev(order_vec)),
+      model_type = factor(model_type, levels = names(type_colors))
+    ) %>%
+    ggplot(aes(x = median, y = predictor, color = model_type)) +
+    geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+    geom_errorbar(aes(xmin = ci95_low, xmax = ci95_high), width = 0.2, linewidth = 0.6) +
+    geom_linerange(aes(xmin = ci80_low, xmax = ci80_high), linewidth = 1.5) +
+    geom_point(size = 2.4) +
+    scale_color_manual(values = type_colors) +
+    scale_y_discrete(labels = label_dict) +
+    coord_cartesian(xlim = x_limits) +
+    labs(
+      title = if (show_title) "Posterior Effect Sizes" else NULL,
+      x     = if (show_x) "Standardized Log-Odds (Median, 80% & 95% CI)" else NULL,
+      y     = NULL
+    ) +
+    base_theme
+  
+  if (!show_y) p <- p + right_col_theme
+  p
+}
+
+# Build individual panels
+p_A <- plot_elpd(orev_comp_plot,        order_vec = orev_natural_order, x_limits = elpd_xlim,  show_y = TRUE, show_title = TRUE, show_x = FALSE)
+p_B <- plot_slopes(res_age_orev$slopes, order_vec = orev_natural_order, x_limits = slope_xlim, show_y = FALSE, show_title = TRUE, show_x = FALSE)
+p_C <- plot_elpd(prag_comp_plot,        order_vec = prag_natural_order, x_limits = elpd_xlim,  show_y = TRUE, show_title = FALSE, show_x = TRUE)
+p_D <- plot_slopes(res_age_prag$slopes, order_vec = prag_natural_order, x_limits = slope_xlim, show_y = FALSE, show_title = FALSE, show_x = TRUE)
+
+# Extract shared legend once, then remove individual legends from panels
+shared_legend <- cowplot::get_legend(p_A)
+
+p_A_clean <- p_A + theme(legend.position = "none")
+p_B_clean <- p_B + theme(legend.position = "none")
+p_C_clean <- p_C + theme(legend.position = "none")
+p_D_clean <- p_D + theme(legend.position = "none")
+
+# Align columns vertically and rows horizontally
+col1_aligned <- cowplot::align_plots(p_A_clean, p_C_clean, align = "v", axis = "lr")
+col2_aligned <- cowplot::align_plots(p_B_clean, p_D_clean, align = "v", axis = "lr")
+
+row1_aligned <- cowplot::align_plots(col1_aligned[[1]], col2_aligned[[1]], align = "h", axis = "tb")
+row2_aligned <- cowplot::align_plots(col1_aligned[[2]], col2_aligned[[2]], align = "h", axis = "tb")
+
+orev_row <- cowplot::plot_grid(
+  row1_aligned[[1]], row1_aligned[[2]],
+  ncol = 2,
+  labels = c("A", "B"), label_size = 17, label_fontface = "bold",
+  label_x = c(0, -0.02),
+  rel_widths = c(1.5, 1)
+)
+
+prag_row <- cowplot::plot_grid(
+  row2_aligned[[1]], row2_aligned[[2]],
+  ncol = 2,
+  labels = c("C", "D"), label_size = 17, label_fontface = "bold",
+  label_x = c(0, -0.02),
+  label_y = c(1.04, 1.04),
+  rel_widths = c(1.5, 1)
+)
+
+# 4-panel combined manuscript figure (with shared top legend)
+combined_4panel <- cowplot::plot_grid(
+  shared_legend,
+  orev_row,
+  prag_row,
+  ncol = 1,
+  rel_heights = c(0.06, 1, 1)
+)
+
+ggsave(
+  "../outputs/bayesian_model_comparisons.png",
+  combined_4panel,
+  width = 13.5,
+  height = 12,
+  dpi = 300
+)
+
+# Single-domain figures (with shared top legend for slide deck)
+orev_single <- cowplot::plot_grid(
+  shared_legend,
+  orev_row,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+prag_single <- cowplot::plot_grid(
+  shared_legend,
+  prag_row,
+  ncol = 1,
+  rel_heights = c(0.08, 1)
+)
+
+ggsave(
+  "../outputs/bayesian_model_comparisons_orev.png",
+  orev_single,
+  width = 10.5,
+  height = 7.5,
+  dpi = 300
+)
+
+ggsave(
+  "../outputs/bayesian_model_comparisons_prag.png",
+  prag_single,
+  width = 10.5,
+  height = 7.5,
+  dpi = 300
+)
+```
+
+```{r create_interaction_visualizations}
+# 1. Summary table of the 6 interaction models (3 for oREV, 3 for PRAG)
+orev_int_stats <- res_age_orev$slopes %>%
+  filter(predictor %in% c(
+    "pct_face_visible_x_age",
+    "kcs_per_overall_x_age",
+    "pct_Interacting_x_age"
+  )) %>%
+  left_join(
+    res_age_orev$comparison %>% select(model, elpd_diff, se_diff, BF_vs_age, BF_vs_add),
+    by = c("predictor" = "model")
+  )
+
+prag_int_stats <- res_age_prag$slopes %>%
+  filter(predictor %in% c(
+    "avg_turn_duration_x_age",
+    "turns_per_minute_interacting_x_age",
+    "pct_Interacting_x_age"
+  )) %>%
+  left_join(
+    res_age_prag$comparison %>% select(model, elpd_diff, se_diff, BF_vs_age, BF_vs_add),
+    by = c("predictor" = "model")
+  )
+
+bind_rows(
+  orev_int_stats %>% mutate(outcome = "oREV"),
+  prag_int_stats %>% mutate(outcome = "PRAG")
+) %>%
+  select(outcome, predictor, median, ci95_low, ci95_high, elpd_diff, se_diff, BF_vs_age, BF_vs_add) %>%
+  kable(digits = 3, caption = "Selected Interaction Models (oREV & PRAG)")
+
+# 2. Plot conditional effects + observed accuracy on original predictor & age scales
+plot_int_original_units <- function(res_obj, raw_df, pred_col, succ_col, trials_col,
+                                    x_label, y_label, is_pct = FALSE) {
+  
+  # Exact complete-case subset used during model fitting
+  cc_df <- raw_df %>%
+    select(all_of(c(succ_col, trials_col, "age_at_test", predictors))) %>%
+    drop_na()
+  
+  mu_x   <- mean(cc_df[[pred_col]])
+  sd_x   <- sd(cc_df[[pred_col]])
+  mu_age <- mean(cc_df$age_at_test)
+  sd_age <- sd(cc_df$age_at_test)
+  
+  age_labels <- c(
+    sprintf("%.1f yrs (+1 SD)", mu_age + sd_age),
+    sprintf("%.1f yrs (Mean)",  mu_age),
+    sprintf("%.1f yrs (-1 SD)", mu_age - sd_age)
+  )
+  
+  # Extract posterior conditional curves and back-transform x from SD to original units
+  fit_name <- paste0(pred_col, "_x_age")
+  ce_raw <- conditional_effects(
+    res_obj$fits[[fit_name]],
+    effects = "target_pred:age_at_test"
+  )[[1]]
+  
+  ce_df <- ce_raw %>%
+    mutate(
+      x_orig    = effect1__ * sd_x + mu_x,
+      age_group = factor(as.character(effect2__), levels = c("1", "0", "-1"), labels = age_labels)
+    )
+  
+  # Observed data in original units
+  obs_df <- cc_df %>%
+    mutate(
+      prop_correct = .data[[succ_col]] / .data[[trials_col]],
+      age_z        = (age_at_test - mu_age) / sd_age,
+      age_group    = factor(
+        case_when(
+          age_z >  0.5 ~ age_labels[1],
+          age_z < -0.5 ~ age_labels[3],
+          TRUE         ~ age_labels[2]
+        ),
+        levels = age_labels
+      )
+    )
+  
+  age_palette <- setNames(c("#D95F02", "#1B9E77", "#7570B3"), age_labels)
+  
+  p <- ggplot(ce_df, aes(x = x_orig, y = estimate__, color = age_group, fill = age_group)) +
+    geom_ribbon(aes(ymin = lower__, ymax = upper__), alpha = 0.20, color = NA) +
+    geom_line(linewidth = 1.1) +
+    geom_point(
+      data = obs_df,
+      aes(x = .data[[pred_col]], y = prop_correct, color = age_group),
+      inherit.aes = FALSE,
+      size = 2.2,
+      alpha = 0.8
+    ) +
+    scale_color_manual(values = age_palette) +
+    scale_fill_manual(values = age_palette) +
+    scale_y_continuous(labels = scales::percent_format(accuracy = 1), limits = c(0.15, 1)) +
+    labs(
+      x     = x_label,
+      y     = y_label,
+      color = "Age at test",
+      fill  = "Age at test"
+    ) +
+    theme_bw(base_size = 12.5) +
+    theme(legend.position = "bottom")
+  
+  if (is_pct) {
+    if (max(cc_df[[pred_col]], na.rm = TRUE) <= 1) {
+      p <- p + scale_x_continuous(labels = scales::percent_format(accuracy = 1))
+    } else {
+      p <- p + scale_x_continuous(labels = scales::percent_format(accuracy = 1, scale = 1))
+    }
+  }
+  
+  p
+}
+
+# Left column: oREV panels (Rows 1–3)
+p_orev_1 <- plot_int_original_units(
+  res_age_orev, final_df, "pct_face_visible", "orev_successes", "orev_trials",
+  "Face visibility (%)", "oREV accuracy", is_pct = TRUE
+)
+p_orev_2 <- plot_int_original_units(
+  res_age_orev, final_df, "kcs_per_overall", "orev_successes", "orev_trials",
+  "Child speech (% overall)", "oREV accuracy", is_pct = TRUE
+)
+p_orev_3 <- plot_int_original_units(
+  res_age_orev, final_df, "pct_Interacting", "orev_successes", "orev_trials",
+  "Time interacting (%)", "oREV accuracy", is_pct = TRUE
+)
+
+# Right column: PRAG panels (Rows 1–3)
+p_prag_1 <- plot_int_original_units(
+  res_age_prag, final_df, "avg_turn_duration", "prag_successes", "prag_trials",
+  "Child turn duration (s)", "PRAG accuracy", is_pct = FALSE
+)
+p_prag_2 <- plot_int_original_units(
+  res_age_prag, final_df, "turns_per_minute_interacting", "prag_successes", "prag_trials",
+  "Turns/min (interacting)", "PRAG accuracy", is_pct = FALSE
+)
+p_prag_3 <- plot_int_original_units(
+  res_age_prag, final_df, "pct_Interacting", "prag_successes", "prag_trials",
+  "Time interacting (%)", "PRAG accuracy", is_pct = TRUE
+)
+
+# Extract one shared legend and arrange in a 3x2 grid (oREV left, PRAG right; Time interacting on Row 3)
+shared_int_legend <- cowplot::get_legend(p_orev_1)
+
+int_grid <- cowplot::plot_grid(
+  p_orev_1 + theme(legend.position = "none"),
+  p_prag_1 + theme(legend.position = "none"),
+  p_orev_2 + theme(legend.position = "none"),
+  p_prag_2 + theme(legend.position = "none"),
+  p_orev_3 + theme(legend.position = "none"),
+  p_prag_3 + theme(legend.position = "none"),
+  ncol = 2,
+  align = "hv",
+  axis = "tblr",
+  labels = c("A", "B", "C", "D", "E", "F"),
+  label_size = 14
+)
+
+interaction_check_plot <- cowplot::plot_grid(
+  int_grid,
+  shared_int_legend,
+  ncol = 1,
+  rel_heights = c(1, 0.07)
+)
+
+ggsave(
+  "../outputs/interaction_checks.png",
+  interaction_check_plot,
+  width = 11,
+  height = 12,
   dpi = 300
 )
 ```
