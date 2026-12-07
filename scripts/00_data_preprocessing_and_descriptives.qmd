@@ -13,7 +13,7 @@ library(jsonlite)
 library(readxl)
 library(tidyboot)
 library(ggpubr)
-library(ggcorrplot)
+#library(ggcorrplot)
 library(reshape2)
 library(dplyr)
 ```
@@ -34,12 +34,12 @@ turn_abs_data <- read_csv("../data/04a_global_turn_taking_summary.csv") |>
 turn_durations_data <- read_csv("../data/04b_turn_durations_summary.csv")
 
 #frame_composition_data <- read_csv("../data/05_interaction_composition.csv")
-frame_composition_data <- read_csv("../data/05_interaction_composition.csv") %>%
+frame_composition_data <- read_csv("../data/05_cue_specificity.csv") %>%
   mutate(
     person_or_face_present = if_else(has_face == 1 | has_person == 1, 1, 0)
   )
 
-social_state_data <- read_csv("../data/01_interaction_segments.csv")
+social_state_data <- read_csv("../data/interaction_segments.csv")
 ```
 
 ```{r data_cleaning}
@@ -273,7 +273,7 @@ kcs_rel_wide <- kcs_rel_data %>%
   mutate(age_at_recording = min(age_at_recording, na.rm = TRUE)) %>%
   
   # 2. Group by child, that global age, and state to aggregate speech
-  group_by(child_id, age_at_recording, interaction_type) %>%
+  group_by(child_id, age_at_recording, social_state) %>%
   summarize(
     total_segment_minutes = sum(segment_duration_minutes, na.rm = TRUE),
     total_speech_minutes = sum(kchi_speech_minutes, na.rm = TRUE),
@@ -283,9 +283,9 @@ kcs_rel_wide <- kcs_rel_data %>%
   ) %>%
   
   # 3. Pivot to wide format
-  select(child_id, age_at_recording, interaction_type, total_speech_activity) %>%
+  select(child_id, age_at_recording, social_state, total_speech_activity) %>%
   pivot_wider(
-    names_from = interaction_type, 
+    names_from = social_state, 
     values_from = total_speech_activity,
     names_prefix = "kcs_per_" 
   )
@@ -297,7 +297,7 @@ process_exposure <- function(data, prefix) {
   data %>%
     group_by(child_id) %>%
     mutate(age_at_recording = min(age_at_recording, na.rm = TRUE)) %>%
-    group_by(child_id, age_at_recording, interaction_type) %>%
+    group_by(child_id, age_at_recording, social_state) %>%
     summarize(
       total_segment_sec = sum(total_segment_duration, na.rm = TRUE),
       total_speech_sec = sum(total_speech_seconds, na.rm = TRUE),
@@ -305,9 +305,9 @@ process_exposure <- function(data, prefix) {
       activity_prop = total_speech_sec / total_segment_sec,
       .groups = "drop"
     ) %>%
-    select(child_id, age_at_recording, interaction_type, activity_prop) %>%
+    select(child_id, age_at_recording, social_state, activity_prop) %>%
     pivot_wider(
-      names_from = interaction_type, 
+      names_from = social_state, 
       values_from = activity_prop,
       names_prefix = paste0(prefix, "_per_")
     )
@@ -431,7 +431,7 @@ social_state_wide <- social_state_data %>%
   ) %>%
   
   # 2. Group by child, their global min age, and state
-  group_by(child_id, min_age_rec, interaction_type) %>%
+  group_by(child_id, min_age_rec, social_state) %>%
   summarise(
     prop = sum(duration_sec) / max(child_total_sec),
     .groups = "drop"
@@ -439,7 +439,7 @@ social_state_wide <- social_state_data %>%
   
   # 3. Pivot to wide format
   pivot_wider(
-    names_from = interaction_type, 
+    names_from = social_state, 
     values_from = prop,
     names_prefix = "pct_"
   )
@@ -525,21 +525,138 @@ write_csv(final_df, "../data/final_feature_df.csv")
 ```
 
 ```{r generate_matrix}
+# 1. Define full label dictionary (retained predictors + excluded variants)
+label_dict <- c(
+  "age_at_test"                      = "Age",
+  
+  # Global Ecology
+  "pct_Interacting"                  = "Time interacting",
+
+  # Vocal Activity
+  "kcs_per_overall"                  = "Child speech (all)",
+  "kcs_per_Interacting"              = "Child speech (int.)",
+  "kcs_per_Not_Interacting"          = "Child speech (not int.)",
+  
+  # Speech Exposure (total)
+  "total_speech_exposure_per_overall"         = "Speech Exposure (all)",
+  "total_speech_exposure_per_Interacting"     = "Speech Exposure (int.)",
+  "total_speech_exposure_per_Not_Interacting" = "Speech Exposure (not int.)",
+  
+  # Child-directed speech
+  "kcds_exposure_per_overall"                 = "Directed speech (all)",
+  "kcds_exposure_per_Interacting"             = "Directed speech (int.)",
+  "kcds_exposure_per_Not_Interacting"         = "Directed speech (not int.)",
+  
+  # Overheard speech
+  "ohs_exposure_per_overall"                  = "Overheard speech (all)",
+  "ohs_exposure_per_Interacting"              = "Overheard speech (int.)",
+  "ohs_exposure_per_Not_Interacting"          = "Overheard speech (not int.)",
+  
+  # Turn-taking
+  "turns_per_minute_overall"         = "Turns/Minute (all)",
+  "turns_per_minute_interacting"     = "Turns/Minute (int.)",
+  "agency_initiation_prop"           = "Conversational agency",
+  "avg_turn_duration"                = "Turn duration",
+  "avg_block_duration"               = "Block duration",
+  "avg_turns_per_block"              = "Turns/block",
+  
+  # Visuals
+  "pct_face_visible"                 = "Face visibility",
+  "pct_person_visible"               = "Person visibility",
+  "pct_face_or_person_visible"        = "Face/person visibility",
+  "avg_face_proximity"               = "Face proximity"
+)
+
+# 2. Group each retained predictor immediately before its absorbed variables
+iv_list <- c(
+  # Cluster 1: Child Vocalizations
+  "kcs_per_overall",
+  "kcs_per_Interacting", "kcs_per_Not_Interacting",
+  
+  # Cluster 2: Directed Speech Input
+  "kcds_exposure_per_Interacting",
+  "kcds_exposure_per_overall", "kcds_exposure_per_Not_Interacting",
+  
+  # Cluster 3: Overheard & Total Speech Exposure
+  "ohs_exposure_per_Not_Interacting",
+  "ohs_exposure_per_Interacting", "ohs_exposure_per_overall",
+  "total_speech_exposure_per_Not_Interacting", "total_speech_exposure_per_Interacting", "total_speech_exposure_per_overall",
+  
+  # Cluster 4: Conversational Contingency
+  "turns_per_minute_interacting",
+  "turns_per_minute_overall", "avg_turns_per_block",
+  
+  # Cluster 5: Utterance Complexity (standalone)
+  "avg_turn_duration",
+  
+  # Cluster 6: Communicative Agency (standalone)
+  "agency_initiation_prop",
+  
+  # Cluster 7: Visual Access to Faces
+  "pct_face_visible",
+  "pct_person_visible", "pct_face_or_person_visible", "avg_face_proximity",
+  
+  # Cluster 8: Active Social Engagement
+  "pct_Interacting","avg_block_duration"
+)
+
+# 3. Calculate correlations
+iv_cor_matrix <- final_df %>%
+  select(any_of(iv_list)) %>% 
+  mutate(across(everything(), ~ as.numeric(as.character(.)))) %>%
+  cor(use = "pairwise.complete.obs", method = "pearson")
+
+# 4. Mask upper triangle & diagonal so retained predictors sit on y-axis with absorbed cells to their right
+iv_cor_matrix[upper.tri(iv_cor_matrix, diag = TRUE)] <- NA
+
+# 5. Reshape for plotting
+melted_iv_cor <- reshape2::melt(iv_cor_matrix, na.rm = TRUE)
+
+# 6. Plot correlation matrix
+ggplot(melted_iv_cor, aes(Var1, Var2, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(
+    low = "#2166ac",
+    high = "#b2182b",
+    mid = "white",
+    limit = c(-1, 1),
+    name = "Pearson\nr"
+  ) +
+  scale_x_discrete(labels = label_dict) +
+  scale_y_discrete(labels = label_dict) +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(
+      angle = 60, vjust = 1, hjust = 1, size = 24
+    ),
+    axis.text.y = element_text(size = 24),
+    axis.title = element_blank(),
+    panel.grid.major = element_blank(),
+    legend.title = element_text(size = 20),
+    legend.text = element_text(size = 20)
+  ) +
+  coord_fixed()
+
+# 7. Save plot
+ggsave(
+  "../outputs/predictor_matrix_large.png",
+  width = 16,
+  height = 14,
+  dpi = 300
+)
+```
+
+```{r}
 # 1. Define your Independent Variables
 iv_list <- c(
+  "pct_Interacting",
   "kcs_per_overall", 
-  "kcs_per_Interacting", "kcs_per_Not_Interacting",
-  "total_speech_exposure_per_overall", "total_speech_exposure_per_Interacting", "total_speech_exposure_per_Not_Interacting",
-  "kcds_exposure_per_overall", "kcds_exposure_per_Interacting", "kcds_exposure_per_Not_Interacting",
-  "ohs_exposure_per_overall", "ohs_exposure_per_Interacting", "ohs_exposure_per_Not_Interacting",
-  "turns_per_minute_overall",
+  "kcds_exposure_per_Interacting",
+  "ohs_exposure_per_Not_Interacting",
   "turns_per_minute_interacting",
   "agency_initiation_prop",
   "avg_turn_duration",
-  "avg_block_duration",
-  "avg_turns_per_block",
-  "pct_face_visible", "pct_person_visible", "pct_face_or_person_visible", "avg_face_proximity",
-  "pct_Interacting", "pct_Not_Interacting"
+  "pct_face_visible"
 )
 
 # 2. Convert to numeric and THEN run correlation
@@ -550,7 +667,7 @@ iv_cor_matrix <- final_df %>%
   cor(use = "pairwise.complete.obs", method = "pearson")
 
 # 3. Plotting code remains the same
-melted_iv_cor <- melt(iv_cor_matrix)
+melted_iv_cor <- reshape2::melt(iv_cor_matrix)
 
 # Mask the lower triangle and diagonal
 #iv_cor_matrix[lower.tri(iv_cor_matrix, diag = TRUE)] <- NA
@@ -573,5 +690,5 @@ ggplot(melted_iv_cor, aes(Var1, Var2, fill = value)) +
   # This forces the tiles to be perfect squares
   coord_fixed()
 
-ggsave("../outputs/predictor_matrix_large.png", width = 14, height = 12, dpi = 300)
+ggsave("../outputs/predictor_matrix.png", width = 14, height = 12, dpi = 300)
 ```
